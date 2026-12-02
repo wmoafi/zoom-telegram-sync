@@ -37,6 +37,7 @@ jobs:
         run: python zoom_to_telegram.py
 
       - name: Commit updated sync state
+        if: always()
         run: |
           git config user.name "Zoom Cloud Bot"
           git config user.email "bot@tafawuq.local"

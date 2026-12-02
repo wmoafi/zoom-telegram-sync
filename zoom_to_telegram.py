@@ -15,6 +15,7 @@ import time
 import base64
 import tempfile
 import asyncio
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 import requests
 
@@ -32,6 +33,9 @@ TELEGRAM_API_HASH = os.environ.get("TELEGRAM_API_HASH", "").strip()
 ZOOM_ACCOUNT_ID = os.environ.get("ZOOM_ACCOUNT_ID", "W8kO7Z5jTPCYpgNa13yGlQ").strip()
 ZOOM_CLIENT_ID = os.environ.get("ZOOM_CLIENT_ID", "").strip()
 ZOOM_CLIENT_SECRET = os.environ.get("ZOOM_CLIENT_SECRET", "").strip()
+
+MIN_DURATION_MINUTES = int(os.environ.get("MIN_DURATION_MINUTES", "5"))
+MIN_FILE_SIZE_BYTES = int(os.environ.get("MIN_FILE_SIZE_MB", "10")) * 1024 * 1024
 
 
 def load_state():
@@ -196,10 +200,31 @@ def upload_via_bot_http(file_path, caption, thread_id):
     print("Uploaded successfully via Bot HTTP API!")
 
 
+def delete_zoom_recording_to_trash(meeting, access_token):
+    raw_uuid = str(meeting.get("uuid") or meeting.get("id") or "").strip()
+    if not raw_uuid:
+        return
+    if raw_uuid.startswith("/") or "//" in raw_uuid:
+        encoded_id = urllib.parse.quote(urllib.parse.quote(raw_uuid, safe=""), safe="")
+    else:
+        encoded_id = urllib.parse.quote(raw_uuid, safe="")
+    resp = requests.delete(
+        f"https://api.zoom.us/v2/meetings/{encoded_id}/recordings",
+        params={"action": "trash"},
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=30,
+    )
+    if resp.status_code in (200, 204):
+        print(f"Moved Zoom recording to trash: {meeting.get('topic')} ({raw_uuid})")
+    else:
+        print(f"Warning: Zoom trash returned {resp.status_code}: {resp.text[:200]}")
+
+
 def main():
     state = load_state()
     downloaded_ids = set(state["downloaded_ids"])
     counters = dict(state["lesson_counters"])
+    seen_in_current_run = set()
 
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
@@ -224,7 +249,16 @@ def main():
             continue
 
         unique_id = str(video_file.get("id") or f"{m.get('uuid', '')}_{m.get('start_time', '')}")
-        if unique_id in downloaded_ids:
+        meeting_key = f"{m.get('uuid', m.get('id', ''))}_{m.get('start_time', '')}"
+
+        if unique_id in downloaded_ids or meeting_key in downloaded_ids or unique_id in seen_in_current_run or meeting_key in seen_in_current_run:
+            continue
+
+        # Filter out short test/accidental clips (duration < 5 min or size < 10 MB)
+        duration_min = int(m.get("duration") or 0)
+        file_size = int(video_file.get("file_size") or 0)
+        if (duration_min > 0 and duration_min < MIN_DURATION_MINUTES) or (file_size > 0 and file_size < MIN_FILE_SIZE_BYTES):
+            print(f"Skipping short clip: {m.get('topic')} (duration={duration_min}m, size={file_size/(1024*1024):.1f}MB)")
             continue
 
         # Preserve 3-hour processing buffer
@@ -262,6 +296,10 @@ def main():
         print(f"Processing [{grade_folder}] -> {final_topic} (ID: {unique_id})")
         try:
             size_bytes = download_zoom_mp4(video_file["download_url"], token, tmp_path)
+            if size_bytes < MIN_FILE_SIZE_BYTES:
+                print(f"Skipping downloaded short/empty file ({size_bytes/(1024*1024):.1f} MB): {final_topic}")
+                continue
+
             caption = f"🎥 {final_topic}"
 
             if TELEGRAM_API_ID and TELEGRAM_API_HASH:
@@ -273,12 +311,20 @@ def main():
                     )
                 upload_via_bot_http(tmp_path, caption, thread_id)
 
-            # Update state immediately (NO Zoom deletion!)
+            # Mark as uploaded immediately to prevent duplicates
+            seen_in_current_run.add(unique_id)
+            seen_in_current_run.add(meeting_key)
             downloaded_ids.add(unique_id)
+            downloaded_ids.add(meeting_key)
             state["downloaded_ids"].append(unique_id)
+            if meeting_key != unique_id:
+                state["downloaded_ids"].append(meeting_key)
             state["lesson_counters"][grade_folder] = lesson_number
             save_state(state)
             uploaded_count += 1
+
+            # Move recording to Zoom trash just like the previous n8n system
+            delete_zoom_recording_to_trash(m, token)
         finally:
             if os.path.exists(tmp_path):
                 try:
